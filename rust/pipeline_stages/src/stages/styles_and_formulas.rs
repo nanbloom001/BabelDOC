@@ -907,9 +907,13 @@ fn remove_lines(
         let b = *curve.bounding_box();
         let protected =
             lh::is_curve_in_figure_table_layout_with_threshold(Some(&b), &index, &map, protection)?;
-        let overlaps = boxes
-            .iter()
-            .any(|pb| lh::calculate_iou_for_boxes(&b, pb).unwrap_or(0.0) > threshold);
+        let mut overlaps = false;
+        for pb in &boxes {
+            if lh::curve_overlaps_paragraph_box(&b, pb, threshold)? {
+                overlaps = true;
+                break;
+            }
+        }
         if protected || !overlaps {
             out.push(curve);
         } else {

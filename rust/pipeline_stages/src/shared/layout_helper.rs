@@ -658,6 +658,73 @@ pub fn is_character_in_formula_layout(
     Ok(None)
 }
 
+const THIN_CURVE_MIN_SPAN: f64 = 0.5;
+
+fn is_thin_curve_box(box_: &BoundingBox) -> bool {
+    (box_.x2 - box_.x) < THIN_CURVE_MIN_SPAN || (box_.y2 - box_.y) < THIN_CURVE_MIN_SPAN
+}
+
+/// Expands zero- or near-zero-thickness curve boxes to a minimum span so
+/// area-based IoU checks do not collapse to 0.0 on horizontal/vertical rules.
+pub fn inflate_thin_curve_box(box_: &BoundingBox, min_span: f64) -> BoundingBox {
+    let mut x = box_.x;
+    let mut y = box_.y;
+    let mut x2 = box_.x2;
+    let mut y2 = box_.y2;
+    if x2 - x < min_span {
+        let cx = 0.5 * (x + x2);
+        x = cx - 0.5 * min_span;
+        x2 = cx + 0.5 * min_span;
+    }
+    if y2 - y < min_span {
+        let cy = 0.5 * (y + y2);
+        y = cy - 0.5 * min_span;
+        y2 = cy + 0.5 * min_span;
+    }
+    BoundingBox { x, y, x2, y2 }
+}
+
+/// Protects full-width/full-height thin rules sitting on a paragraph boundary
+/// (such as code-block borders, footnote separators, or callout rules).
+pub fn is_paragraph_border_rule(curve_box: &BoundingBox, para_box: &BoundingBox) -> bool {
+    let cw = curve_box.x2 - curve_box.x;
+    let ch = curve_box.y2 - curve_box.y;
+    let pw = para_box.x2 - para_box.x;
+    let ph = para_box.y2 - para_box.y;
+    if ch < THIN_CURVE_MIN_SPAN && cw >= THIN_CURVE_MIN_SPAN && pw > 0.0 {
+        let cy = 0.5 * (curve_box.y + curve_box.y2);
+        if cw > pw * 0.85
+            && ((cy - para_box.y).abs() < 2.0 || (cy - para_box.y2).abs() < 2.0)
+        {
+            return true;
+        }
+    }
+    if cw < THIN_CURVE_MIN_SPAN && ch >= THIN_CURVE_MIN_SPAN && ph > 0.0 {
+        let cx = 0.5 * (curve_box.x + curve_box.x2);
+        if ch > ph * 0.85
+            && ((cx - para_box.x).abs() < 2.0 || (cx - para_box.x2).abs() < 2.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn curve_overlaps_paragraph_box(
+    curve_box: &BoundingBox,
+    para_box: &BoundingBox,
+    overlap_threshold: f64,
+) -> Result<bool, LayoutHelperError> {
+    if is_thin_curve_box(curve_box) {
+        if is_paragraph_border_rule(curve_box, para_box) {
+            return Ok(false);
+        }
+        let inflated = inflate_thin_curve_box(curve_box, THIN_CURVE_MIN_SPAN);
+        return Ok(calculate_iou_for_boxes(&inflated, para_box)? > overlap_threshold);
+    }
+    Ok(calculate_iou_for_boxes(curve_box, para_box)? > overlap_threshold)
+}
+
 pub fn is_curve_in_figure_table_layout(
     curve_box: Option<&BoundingBox>,
     index: &LayoutIndex,
@@ -675,6 +742,11 @@ pub fn is_curve_in_figure_table_layout_with_threshold(
     let Some(curve_box) = curve_box else {
         return Ok(false);
     };
+    let query_box = if is_thin_curve_box(curve_box) {
+        inflate_thin_curve_box(curve_box, THIN_CURVE_MIN_SPAN)
+    } else {
+        *curve_box
+    };
     const LABELS: &[&str] = &[
         "figure",
         "table",
@@ -691,13 +763,13 @@ pub fn is_curve_in_figure_table_layout_with_threshold(
         "wireless_table_cell",
         "table_footnote",
     ];
-    for candidate_id in index.intersection(coords(curve_box))? {
+    for candidate_id in index.intersection(coords(&query_box))? {
         let Some(Some(layout)) = layout_map.get(candidate_id) else {
             continue;
         };
         if LABELS.contains(&layout.class_name.as_str()) {
             if let Some(layout_box) = layout.bounding_box {
-                if calculate_iou_for_boxes(curve_box, &layout_box)? > protection_threshold {
+                if calculate_iou_for_boxes(&query_box, &layout_box)? > protection_threshold {
                     return Ok(true);
                 }
             }
@@ -723,7 +795,7 @@ pub fn is_curve_overlapping_with_paragraphs_with_threshold(
     };
     for paragraph in paragraphs {
         if let Some(bounds) = get_paragraph_bounding_box(paragraph)? {
-            if calculate_iou_for_boxes(curve_box, &bounds)? > overlap_threshold {
+            if curve_overlaps_paragraph_box(curve_box, &bounds, overlap_threshold)? {
                 return Ok(true);
             }
         }
@@ -1123,4 +1195,75 @@ pub fn is_same_graphic_state(
         return Ok(false);
     };
     Ok(graphic_states_equivalent(gs1, gs2, graphic_ops).unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_height_underline_inside_paragraph_overlaps() {
+        let para = BoundingBox {
+            x: 48.0,
+            y: 280.0,
+            x2: 290.0,
+            y2: 450.0,
+        };
+        let underline = BoundingBox {
+            x: 218.94,
+            y: 426.40,
+            x2: 258.05,
+            y2: 426.40,
+        };
+        assert!(curve_overlaps_paragraph_box(&underline, &para, 0.9).unwrap());
+    }
+
+    #[test]
+    fn zero_height_paragraph_border_rule_is_protected() {
+        let para = BoundingBox {
+            x: 50.0,
+            y: 200.0,
+            x2: 250.0,
+            y2: 300.0,
+        };
+        let top_rule = BoundingBox {
+            x: 50.0,
+            y: 299.5,
+            x2: 250.0,
+            y2: 299.5,
+        };
+        let left_rule = BoundingBox {
+            x: 50.5,
+            y: 200.0,
+            x2: 50.5,
+            y2: 300.0,
+        };
+        assert!(!curve_overlaps_paragraph_box(&top_rule, &para, 0.9).unwrap());
+        assert!(!curve_overlaps_paragraph_box(&left_rule, &para, 0.9).unwrap());
+    }
+
+    #[test]
+    fn zero_height_table_rule_is_protected_in_table_layout() {
+        let layouts = vec![LayoutRegionEntry {
+            id: LayoutId(1),
+            class_name: "table".to_owned(),
+            bounding_box: Some(BoundingBox {
+                x: 40.0,
+                y: 100.0,
+                x2: 500.0,
+                y2: 300.0,
+            }),
+        }];
+        let (index, map) = LayoutIndex::build(&layouts).unwrap();
+        let table_rule = BoundingBox {
+            x: 50.0,
+            y: 250.0,
+            x2: 490.0,
+            y2: 250.0,
+        };
+        assert!(
+            is_curve_in_figure_table_layout_with_threshold(Some(&table_rule), &index, &map, 0.9)
+                .unwrap()
+        );
+    }
 }
