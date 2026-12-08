@@ -314,3 +314,133 @@ pub fn is_cid_character(text: &str) -> bool {
     static CID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(cid:\d+\)$").unwrap());
     CID.is_match(text) || text.strip_suffix('\n').is_some_and(|s| CID.is_match(s))
 }
+
+const FLOATING_ACCENT_CHARS: &[char] = &[
+    'ˆ', '˜', '¯', '˙', '¨', 'ˇ', '˘', '´', '`', '^', '~',
+];
+
+/// Strips subset prefix (`ABCDEF+`) and decodes `BASE64:` font names when present.
+pub fn clean_font_name(font_name: &str) -> String {
+    if let Some(encoded) = font_name.strip_prefix("BASE64:") {
+        if let Ok(decoded) = base64_decode_python_tolerant(encoded) {
+            let suffix = decoded
+                .rsplit(|byte| *byte == b'+')
+                .next()
+                .unwrap_or_default();
+            return String::from_utf8_lossy(suffix).into_owned();
+        }
+    }
+    font_name
+        .rsplit('+')
+        .next()
+        .unwrap_or(font_name)
+        .to_owned()
+}
+
+/// Returns true for small diacritic/accent glyphs (such as CMR10 `ˆ` U+02C6)
+/// that sit above a base character and can detach during line splitting.
+pub fn is_floating_accent(character: &impl CharacterLike) -> bool {
+    let Some(text) = character.char_unicode_cow() else {
+        return false;
+    };
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() || ch.is_whitespace() {
+        return false;
+    }
+    let Some(vb) = character.char_visual_bbox() else {
+        return false;
+    };
+    if (vb.y2 - vb.y) > 4.5 || (vb.x2 - vb.x) > 9.0 {
+        return false;
+    }
+    FLOATING_ACCENT_CHARS.contains(&ch)
+        || super::layout_helper::unicode::category_is(ch, "Mn")
+        || super::layout_helper::unicode::category_is(ch, "Sk")
+}
+
+/// Finds the nearby base glyph directly underneath a floating accent at `idx`.
+pub fn find_accent_base<C: CharacterLike>(idx: usize, chars: &[C]) -> Option<usize> {
+    let cvb = chars.get(idx)?.char_visual_bbox()?;
+    let cx = 0.5 * (cvb.x + cvb.x2);
+    let cw = cvb.x2 - cvb.x;
+    let lo = idx.saturating_sub(6);
+    let hi = (idx + 7).min(chars.len());
+    let mut best: Option<(usize, u8, f64)> = None;
+    for (k, base) in chars.iter().enumerate().take(hi).skip(lo) {
+        if k == idx {
+            continue;
+        }
+        let Some(btext) = base.char_unicode_cow() else {
+            continue;
+        };
+        if btext.is_empty()
+            || btext.chars().all(char::is_whitespace)
+            || is_floating_accent(base)
+        {
+            continue;
+        }
+        let Some(bvb) = base.char_visual_bbox() else {
+            continue;
+        };
+        let bx = 0.5 * (bvb.x + bvb.x2);
+        let bw = bvb.x2 - bvb.x;
+        let x_overlap = cvb.x2.min(bvb.x2) - cvb.x.max(bvb.x);
+        if x_overlap < -1.5 && (cx - bx).abs() > bw.max(cw) * 0.75 + 1.5 {
+            continue;
+        }
+        let y_gap = cvb.y - bvb.y2;
+        if !((-2.0..=4.5).contains(&y_gap) && cvb.y2 > bvb.y2 - 0.5 && bvb.y < cvb.y) {
+            continue;
+        }
+        let priority = if k.abs_diff(idx) == 1 { 0u8 } else { 1u8 };
+        let dist = (cx - bx).abs() + y_gap.abs();
+        let is_better = match best {
+            None => true,
+            Some((_, bp, bd)) => {
+                priority < bp || (priority == bp && dist.total_cmp(&bd).is_lt())
+            }
+        };
+        if is_better {
+            best = Some((k, priority, dist));
+        }
+    }
+    best.map(|(k, _, _)| k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::layout_helper::CharacterInput;
+
+    fn make_char(text: &str, x: f64, y: f64, x2: f64, y2: f64) -> CharacterInput {
+        let b = BoundingBox { x, y, x2, y2 };
+        CharacterInput {
+            bounding_box: Some(b),
+            visual_bbox: Some(b),
+            char_unicode: Some(text.to_owned()),
+            is_synthetic_space: text == " ",
+        }
+    }
+
+    #[test]
+    fn clean_font_name_strips_subset_prefix() {
+        assert_eq!(clean_font_name("ABCDEF+CMBX10"), "CMBX10");
+        assert_eq!(clean_font_name("CMR10"), "CMR10");
+    }
+
+    #[test]
+    fn floating_hat_matches_underlying_ell() {
+        let chars = vec![
+            make_char("n", 100.0, 400.0, 105.0, 405.0),
+            make_char("ˆ", 108.5, 408.2, 111.5, 410.2),
+            make_char("ℓ", 108.0, 400.0, 112.0, 407.1),
+        ];
+        assert!(!is_floating_accent(&chars[0]));
+        assert!(is_floating_accent(&chars[1]));
+        assert!(!is_floating_accent(&chars[2]));
+        assert_eq!(find_accent_base(1, &chars), Some(2));
+    }
+}

@@ -1,6 +1,7 @@
 //! Serial paragraph construction over `babeldoc-ir`.
 use super::paragraph_finder_inputs::{DebugIdSource, ParagraphFinderInputs};
 use super::tree_metrics::*;
+use crate::shared::formula_helper as fh;
 use crate::shared::layout_helper::{
     self as lh, CharacterLike, HEIGHT_NOT_USFUL_CHAR_IN_CHAR, Layout, LayoutIndex, SPACE_REGEX,
     UnicodePart,
@@ -207,13 +208,22 @@ impl WorkingParagraph {
             return Ok(());
         }
         let cs = std::mem::take(&mut self.direct_chars);
-        let bounds = cs
+        let mut bounds = cs
             .iter()
             .map(|c| {
                 let b = char_visual(c)?;
                 Ok((b.y, b.y2))
             })
             .collect::<Result<Vec<_>, StageError>>()?;
+        // Keep floating accents (e.g., CMR10 `ˆ` sitting ~1 pt above `ℓ`) in the
+        // same vertical line bucket as their base glyph without mutating glyph boxes.
+        for (idx, ch) in cs.iter().enumerate() {
+            if fh::is_floating_accent(ch)
+                && let Some(base_k) = fh::find_accent_base(idx, &cs)
+            {
+                bounds[idx] = bounds[base_k];
+            }
+        }
         let min = bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
         let max = bounds.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);
         let step = 0.25;

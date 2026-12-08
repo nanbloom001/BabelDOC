@@ -56,11 +56,16 @@ fn extend_unique_reasons(
     }
 }
 
+fn is_whitespace_text(text: Option<&str>) -> bool {
+    text.is_some_and(|value| !value.is_empty() && value.chars().all(char::is_whitespace))
+}
+
 fn classify_characters_in_composition(
     config: &StylesAndFormulasConfig,
     characters: &[ParagraphFinderCharacter],
     styles: &StylePool,
     formula_font_ids: &BTreeSet<String>,
+    font_names: &HashMap<String, String>,
     first_is_bullet_so_far: bool,
 ) -> Result<(Vec<(bool, bool, Vec<FormulaProtectionReason>)>, bool), StageError> {
     if characters.is_empty() {
@@ -192,15 +197,194 @@ fn classify_characters_in_composition(
         char_reasons.push(reasons);
     }
 
-    Ok((
-        is_formula_tags
-            .into_iter()
-            .zip(corner_mark_flags)
-            .zip(char_reasons)
-            .map(|((a, b), r)| (a, b, r))
-            .collect(),
-        first_is_bullet,
-    ))
+    let mut tagged: Vec<(bool, bool, Vec<FormulaProtectionReason>)> = is_formula_tags
+        .into_iter()
+        .zip(corner_mark_flags)
+        .zip(char_reasons)
+        .map(|((a, b), r)| (a, b, r))
+        .collect();
+
+    let n = tagged.len();
+    let mut nonspace_sizes: Vec<f64> = characters
+        .iter()
+        .filter_map(|c| {
+            let text = c.char_unicode_cow()?;
+            if text.is_empty() || text.chars().all(char::is_whitespace) {
+                return None;
+            }
+            styles.get(*c.style()).font_size.filter(|s| s.is_finite())
+        })
+        .collect();
+    nonspace_sizes.sort_by(f64::total_cmp);
+    let line_norm_sz = if nonspace_sizes.is_empty() {
+        10.0
+    } else {
+        nonspace_sizes[(nonspace_sizes.len() * 3) / 4]
+    };
+
+    // Promote standalone bold/roman math base letters (e.g., CMBX10 `a` in `a_{t:t+H}`)
+    // that are immediately followed by a smaller formula script.
+    for i in 0..n {
+        if tagged[i].0 {
+            continue;
+        }
+        let c = &characters[i];
+        let style = styles.get(*c.style());
+        let Some(cur_size) = style.font_size.filter(|s| s.is_finite()) else {
+            continue;
+        };
+        let Some(text) = c.char_unicode_cow() else {
+            continue;
+        };
+        let mut chs = text.chars();
+        let Some(ch) = chs.next() else {
+            continue;
+        };
+        if chs.next().is_some() || !ch.is_alphabetic() {
+            continue;
+        }
+        if i > 0 && !tagged[i - 1].0 {
+            let prev = &characters[i - 1];
+            let prev_style = styles.get(*prev.style());
+            if prev_style.font_key == style.font_key
+                && prev.char_unicode_cow().as_deref().is_some_and(|s| {
+                    let mut it = s.chars();
+                    it.next().is_some_and(char::is_alphabetic) && it.next().is_none()
+                })
+            {
+                continue;
+            }
+        }
+        if i + 1 >= n || !tagged[i + 1].0 {
+            continue;
+        }
+        let next = &characters[i + 1];
+        let next_text = next.char_unicode_cow();
+        if next_text.is_none() || is_whitespace_text(next_text.as_deref()) {
+            continue;
+        }
+        let next_style = styles.get(*next.style());
+        let Some(next_size) = next_style.font_size.filter(|s| s.is_finite()) else {
+            continue;
+        };
+        if next_size >= cur_size * 0.82 {
+            continue;
+        }
+        if next.bounding_box().x - c.bounding_box().x2 > 2.5 {
+            continue;
+        }
+        let fname = style
+            .font_key
+            .as_ref()
+            .and_then(|k| font_names.get(k))
+            .map(String::as_str)
+            .unwrap_or("");
+        let next_is_math_font = next_style
+            .font_key
+            .as_ref()
+            .is_some_and(|k| formula_font_ids.contains(k));
+        let next2_is_math_script = characters.get(i + 2).is_some_and(|c2| {
+            let s2 = styles.get(*c2.style());
+            s2.font_key
+                .as_ref()
+                .is_some_and(|k| formula_font_ids.contains(k))
+                && s2
+                    .font_size
+                    .is_some_and(|sz| sz.is_finite() && sz < cur_size * 0.82)
+        });
+        if next_is_math_font
+            || fname.starts_with("CMBX")
+            || fname.starts_with("CMR")
+            || fname.starts_with("CMSS")
+            || next2_is_math_script
+        {
+            tagged[i].0 = true;
+            tagged[i].1 = false;
+            push_unique_reason(&mut tagged[i].2, FormulaProtectionReason::FormulaFont);
+        }
+    }
+
+    // Bridge script-sized punctuation/operators (e.g., CMR7 `:` in `t:t+H`) inside compound scripts.
+    for _ in 0..3 {
+        let mut changed = false;
+        for i in 0..n {
+            if tagged[i].0 {
+                continue;
+            }
+            let c = &characters[i];
+            let text = c.char_unicode_cow();
+            let Some(text_str) = text.as_deref() else {
+                continue;
+            };
+            if text_str.is_empty() || is_whitespace_text(Some(text_str)) {
+                continue;
+            }
+            let Some(cur_size) = styles.get(*c.style()).font_size.filter(|s| s.is_finite()) else {
+                continue;
+            };
+            if cur_size >= line_norm_sz * 0.80 {
+                continue;
+            }
+            let left_ok = i > 0
+                && tagged[i - 1].0
+                && !is_whitespace_text(characters[i - 1].char_unicode_cow().as_deref())
+                && styles
+                    .get(*characters[i - 1].style())
+                    .font_size
+                    .is_some_and(|s| s.is_finite() && s < line_norm_sz * 0.85)
+                && (c.bounding_box().x - characters[i - 1].bounding_box().x2) <= 2.5;
+            let right_ok = i + 1 < n
+                && tagged[i + 1].0
+                && !is_whitespace_text(characters[i + 1].char_unicode_cow().as_deref())
+                && styles
+                    .get(*characters[i + 1].style())
+                    .font_size
+                    .is_some_and(|s| s.is_finite() && s < line_norm_sz * 0.85)
+                && (characters[i + 1].bounding_box().x - c.bounding_box().x2) <= 2.5;
+            if (left_ok && right_ok)
+                || (left_ok
+                    && matches!(text_str, ":" | "+" | "-" | "=" | "/" | "," | ";" | "."))
+            {
+                tagged[i].0 = true;
+                tagged[i].1 = true;
+                push_unique_reason(&mut tagged[i].2, FormulaProtectionReason::CornerMark);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Bind floating math accents (e.g., CMR10 `ˆ` over CMMI10 `ℓ`) into their formula base.
+    for i in 0..n {
+        if tagged[i].0 || !fh::is_floating_accent(&characters[i]) {
+            continue;
+        }
+        let Some(base_k) = fh::find_accent_base(i, characters) else {
+            continue;
+        };
+        if base_k.abs_diff(i) <= 2 && tagged[base_k].0 {
+            let base_reasons = tagged[base_k].2.clone();
+            tagged[i].0 = true;
+            if base_reasons.is_empty() {
+                push_unique_reason(&mut tagged[i].2, FormulaProtectionReason::FormulaFont);
+            } else {
+                extend_unique_reasons(&mut tagged[i].2, &base_reasons);
+            }
+            if base_k.abs_diff(i) == 2 {
+                let mid = (i + base_k) / 2;
+                let mid_text = characters[mid].char_unicode_cow();
+                if !tagged[mid].0 && (mid_text.is_none() || is_whitespace_text(mid_text.as_deref()))
+                {
+                    tagged[mid].0 = true;
+                    extend_unique_reasons(&mut tagged[mid].2, &base_reasons);
+                }
+            }
+        }
+    }
+
+    Ok((tagged, first_is_bullet))
 }
 
 fn expanded_box(formula_box: &BoundingBox, tolerance: f64) -> BoundingBox {
@@ -440,6 +624,34 @@ fn font_ids(
     Ok((page_ids, xs))
 }
 
+fn font_names(
+    page: &ParagraphFinderIrPage,
+    fonts: &FontPool,
+) -> (
+    HashMap<String, String>,
+    BTreeMap<u32, HashMap<String, String>>,
+) {
+    let mut page_names = HashMap::new();
+    for &font_id in page.fonts() {
+        let Some(f) = fonts.try_get(font_id) else {
+            continue;
+        };
+        page_names.insert(f.source_key.clone(), fh::clean_font_name(&f.name));
+    }
+    let mut xs = BTreeMap::new();
+    for xo in page.xobjects() {
+        let mut names = page_names.clone();
+        for &font_id in xo.fonts() {
+            let Some(f) = fonts.try_get(font_id) else {
+                continue;
+            };
+            names.insert(f.source_key.clone(), fh::clean_font_name(&f.name));
+        }
+        xs.insert(xo.xobj_id().0, names);
+    }
+    (page_names, xs)
+}
+
 fn classify(
     page: &ParagraphFinderIrPage,
     fonts: &FontPool,
@@ -450,15 +662,19 @@ fn classify(
         return Ok(());
     }
     let (page_ids, xs) = font_ids(page, fonts, config)?;
+    let (page_names, xs_names) = font_names(page, fonts);
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
             continue;
         }
         let mut out = Vec::new();
         let mut first_bullet = false;
-        let ids = match p.source.scope() {
-            RenderScope::FormXobject { xobj_id } => xs.get(&xobj_id.0).unwrap_or(&page_ids),
-            RenderScope::PageMainStream => &page_ids,
+        let (ids, names) = match p.source.scope() {
+            RenderScope::FormXobject { xobj_id } => (
+                xs.get(&xobj_id.0).unwrap_or(&page_ids),
+                xs_names.get(&xobj_id.0).unwrap_or(&page_names),
+            ),
+            RenderScope::PageMainStream => (&page_ids, &page_names),
         };
         let existing = std::mem::take(&mut p.compositions);
         for (index, comp) in existing.into_iter().enumerate() {
@@ -475,6 +691,7 @@ fn classify(
                 &characters,
                 page.styles(),
                 ids,
+                names,
                 first_bullet,
             )?;
             first_bullet = bullet;
@@ -520,7 +737,47 @@ fn classify(
     Ok(())
 }
 
-fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
+fn is_script_comma(
+    idx: usize,
+    chars: &[ParagraphFinderCharacter],
+    styles: &StylePool,
+    max_sz: f64,
+) -> bool {
+    let ch = &chars[idx];
+    if styles
+        .get(*ch.style())
+        .font_size
+        .is_some_and(|s| s.is_finite() && s < max_sz * 0.82)
+    {
+        return true;
+    }
+    let Some(cvb) = ch.char_visual_bbox() else {
+        return false;
+    };
+    for (k, other) in chars.iter().enumerate() {
+        if k == idx {
+            continue;
+        }
+        let other_text = other.char_unicode_cow();
+        if other_text.is_none() || is_whitespace_text(other_text.as_deref()) {
+            continue;
+        }
+        let Some(ovb) = other.char_visual_bbox() else {
+            continue;
+        };
+        if ovb.x2.min(cvb.x2) > ovb.x.max(cvb.x)
+            && (ovb.y2 <= cvb.y + 0.5 || ovb.y >= cvb.y2 - 0.5)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn comma_formulas(
+    paragraphs: &mut [LocalParagraph],
+    styles: &StylePool,
+) -> Result<(), StageError> {
     for p in paragraphs {
         if *p.source.ocr_state() == babeldoc_ir::ParagraphOcrState::InvisibleMetadataSkip {
             continue;
@@ -542,11 +799,29 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 out.push(LocalComposition::Formula(f));
                 continue;
             }
+            let max_sz = f
+                .characters
+                .iter()
+                .filter_map(|c| {
+                    let t = c.char_unicode_cow()?;
+                    if t.is_empty() || t.chars().all(char::is_whitespace) {
+                        return None;
+                    }
+                    styles.get(*c.style()).font_size.filter(|s| s.is_finite())
+                })
+                .fold(0.0_f64, f64::max);
+            let max_sz = if max_sz > 0.0 { max_sz } else { 10.0 };
+            let script_comma_flags: Vec<bool> = (0..f.characters.len())
+                .map(|idx| {
+                    f.characters[idx].char_unicode_cow().as_deref() == Some(",")
+                        && is_script_comma(idx, &f.characters, styles, max_sz)
+                })
+                .collect();
             let mut current = Vec::new();
             let mut level = 0usize;
             let line_id = f.line_id;
             let reasons = f.protection_reasons;
-            for ch in f.characters {
+            for (ch, is_script) in f.characters.into_iter().zip(script_comma_flags) {
                 let text = ch.char_unicode_cow();
                 let s = text.as_deref();
                 if s.is_some_and(|s| LEFT_BRACKET.contains(&s)) {
@@ -555,7 +830,7 @@ fn comma_formulas(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 } else if s.is_some_and(|s| RIGHT_BRACKET.contains(&s)) {
                     level = level.saturating_sub(1);
                     current.push(ch);
-                } else if s == Some(",") && level == 0 {
+                } else if s == Some(",") && level == 0 && !is_script {
                     if !current.is_empty() {
                         out.push(make_local_comp(
                             std::mem::take(&mut current),
@@ -725,7 +1000,48 @@ fn offsets(paragraphs: &mut [LocalParagraph]) -> Result<(), StageError> {
                 xo
             };
             let yo = left.or(right).map_or(0., |((_, y1, _, _), _)| fb.y - y1);
-            let yo = if yo.abs() < 0.1 { 0. } else { yo };
+            let mut yo = if yo.abs() < 0.1 { 0. } else { yo };
+            // Fallback for compact deep scripts whose vertical IoU with the adjacent
+            // baseline character falls just below 0.6 (e.g., `t:t+H` next to `a`).
+            if yo.abs() < 0.1 {
+                let mut adj_box = None;
+                if let Some(prev_idx) = i.checked_sub(1)
+                    && let LocalComposition::Line { characters, .. } = &p.compositions[prev_idx]
+                {
+                    adj_box = characters
+                        .iter()
+                        .rev()
+                        .find(|ch| !is_cid_zero_or_synthetic(ch))
+                        .map(|ch| *ch.bounding_box());
+                }
+                if adj_box.is_none()
+                    && i + 1 < len
+                    && let LocalComposition::Line { characters, .. } = &p.compositions[i + 1]
+                {
+                    adj_box = characters
+                        .iter()
+                        .find(|ch| !is_cid_zero_or_synthetic(ch))
+                        .map(|ch| *ch.bounding_box());
+                }
+                if let Some(ab) = adj_box {
+                    let fh = fb.y2 - fb.y;
+                    let ah = ab.y2 - ab.y;
+                    if ah > 0.0 && fh < ah * 0.85 {
+                        let fcy = 0.5 * (fb.y + fb.y2);
+                        let acy = 0.5 * (ab.y + ab.y2);
+                        let h_gap = (fb.x - ab.x2).max(ab.x - fb.x2);
+                        if h_gap <= 8.0
+                            && (fcy - acy).abs() < ah * 0.85
+                            && lh::calculate_y_true_iou_for_boxes(&fb, &ab)? > 0.25
+                        {
+                            let candidate_yo = fb.y - ab.y;
+                            if candidate_yo.abs() >= 0.1 && candidate_yo.abs() <= ah * 0.85 {
+                                yo = candidate_yo;
+                            }
+                        }
+                    }
+                }
+            }
             if let LocalComposition::Formula(f) = &mut p.compositions[i] {
                 f.x_offset = xo;
                 f.y_offset = yo;
@@ -1247,7 +1563,7 @@ pub fn process(
         let mut forms = pf_page.forms().clone();
 
         classify(&pf_page, document.fonts(), config, &mut local_paras)?;
-        comma_formulas(&mut local_paras)?;
+        comma_formulas(&mut local_paras, pf_page.styles())?;
         merge_formulas(&mut local_paras)?;
         if !config.skip_formula_offset_calculation {
             offsets(&mut local_paras)?;
@@ -1350,5 +1666,73 @@ pub fn process(
 
     document.set_graphic_states(graphic_states);
     Ok(document.into_styles_and_formulas(sf_pages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use babeldoc_ir::{RenderOrder, SourceRenderMode, SourceVisibilitySignals, UnicodeDecodeStatus};
+
+    fn make_glyph(
+        text: &str,
+        style: StyleId,
+        x: f64,
+        y: f64,
+        x2: f64,
+        y2: f64,
+    ) -> ParagraphFinderCharacter {
+        let b = BoundingBox { x, y, x2, y2 };
+        ParagraphFinderCharacter::new(
+            style,
+            b,
+            RenderOrder::OcrForeground { sub: 0 },
+            x2 - x,
+            false,
+            None,
+            false,
+            None,
+            ParagraphFinderCharacterPayload::SourceGlyph {
+                cid: 1,
+                decode: UnicodeDecodeStatus::Decoded {
+                    text: text.to_owned(),
+                },
+                visual_bbox: b,
+                scope: RenderScope::PageMainStream,
+                render_mode: SourceRenderMode::Fill,
+                visibility: SourceVisibilitySignals {
+                    ca_zero: false,
+                    white_text: false,
+                    clipped: false,
+                    occluded_by_bg: false,
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn superscript_comma_is_detected_while_baseline_comma_is_not() {
+        let mut styles = StylePool::new();
+        let normal = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0),
+            font_key: Some("F1".to_owned()),
+            font_size: Some(10.0),
+        });
+        let script = styles.push(CharacterStyle {
+            graphic_state: GraphicStateId(0),
+            font_key: Some("F2".to_owned()),
+            font_size: Some(7.0),
+        });
+        let chars = vec![
+            make_glyph("a", normal, 100.0, 400.0, 105.0, 407.0),
+            make_glyph("τ", script, 105.0, 405.0, 108.0, 409.0),
+            make_glyph(",", script, 108.0, 404.0, 110.0, 406.0),
+            make_glyph("ω", script, 110.0, 405.0, 114.0, 409.0),
+            make_glyph("t", script, 105.0, 397.0, 108.0, 401.5),
+            make_glyph(",", normal, 120.0, 399.0, 122.0, 402.0),
+            make_glyph("b", normal, 124.0, 400.0, 129.0, 407.0),
+        ];
+        assert!(is_script_comma(2, &chars, &styles, 10.0));
+        assert!(!is_script_comma(5, &chars, &styles, 10.0));
+    }
 }
 
